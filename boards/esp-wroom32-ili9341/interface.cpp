@@ -1,132 +1,84 @@
-#include "CYD28_TouchscreenR.h"
 #include "core/powerSave.h"
-#include "core/utils.h"
 #include "hal/bright/bright.h"
 #include "hal/device.h"
-#include "hal/inputs/touch.h"
+#include "hal/inputs/buttons.h"
+#include <driver/gpio.h>
 #include <interface.h>
 
+#define SEL_BTN 17
 #define BTN_ACT LOW
-#define BTN_PIN 0
+#define DW_BTN 22
+#define L_BTN -1
+#define R_BTN -1
+#define UP_BTN -1
 
-extern CYD28_TouchR touch; // defined by hal/inputs/touch.cpp
+static DeviceButtons buttonsCfg() { return DeviceButtons{L_BTN, R_BTN, UP_BTN, DW_BTN, SEL_BTN}; }
 
-static DeviceTouch touchCfg() {
-    DeviceTouch cfg;
-    // The XPT2046 reports landscape (rotation 1) coordinates
-    // rotation:        0      1      2      3
-    const bool swapXY[4] = {true, false, true, false};
-    const bool mirrorX[4] = {true, false, false, true};
-    const bool mirrorY[4] = {false, false, true, true};
-    for (int i = 0; i < 4; i++) {
-        cfg.SwapXY[i] = swapXY[i];
-        cfg.MirrorX[i] = mirrorX[i];
-        cfg.MirrorY[i] = mirrorY[i];
-    }
-    return cfg;
+// Deselect NRF24 (GPIO 16) sebelum OLED SPI init berjalan agar bus SPI tidak bentrok
+static void __attribute__((constructor)) _early_spi_deselect() {
+    gpio_reset_pin(GPIO_NUM_16); // NRF24_CSN
+    gpio_set_direction(GPIO_NUM_16, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_16, 1); // CS HIGH = deselected
+
+    gpio_reset_pin(GPIO_NUM_21); // NRF24_CE
+    gpio_set_direction(GPIO_NUM_21, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_21, 0); // CE LOW = standby
 }
 
 /***************************************************************************************
 ** Function name: _setup_gpio()
-** Location: main.cpp
 ** Description:   initial setup for the device
 ***************************************************************************************/
 void _setup_gpio() {
-    bruceConfigPins.rotation = 1;
-    bruceConfigPins.irTx = 40;
-    bruceConfigPins.i2c_bus = {(gpio_num_t)8, (gpio_num_t)9}; // sda, scl (Grove)
-    bruceConfigPins.rfTx = 8;
-    bruceConfigPins.rfRx = 9;
-    bruceConfigPins.uart_bus = {(gpio_num_t)44, (gpio_num_t)43}; // rx, tx
-    bruceConfigPins.gps_bus = {(gpio_num_t)44, (gpio_num_t)43};  // rx, tx
-    bruceConfigPins.badusb_bus = {(gpio_num_t)9, (gpio_num_t)8}; // rx, tx (Grove, shares I2C pins)
-    // Board's default/generic SPI bus (used by drivers without their own bus, e.g. RC522-SPI)
-    bruceConfigPins.outer_bus = {(gpio_num_t)12, (gpio_num_t)13, (gpio_num_t)11, (gpio_num_t)10};
-    // No dedicated PN532 pins on this board; PN532_bus shares the same slot as outer_bus
-    bruceConfigPins.PN532_bus = {(gpio_num_t)12, (gpio_num_t)13, (gpio_num_t)11, (gpio_num_t)10};
-    bruceConfigPins.CC1101_bus = {
-        (gpio_num_t)12, (gpio_num_t)13, (gpio_num_t)11, (gpio_num_t)10, (gpio_num_t)9
-    }; // sck,miso,mosi,cs,gdo0
+    bruceConfigPins.rotation = 3;
+    bruceConfigPins.uart_bus = {(gpio_num_t)3, (gpio_num_t)1}; // rx, tx
+    bruceConfigPins.outer_bus = {(gpio_num_t)18, (gpio_num_t)19, (gpio_num_t)23, (gpio_num_t)16};
     bruceConfigPins.NRF24_bus = {
-        (gpio_num_t)12, (gpio_num_t)13, (gpio_num_t)11, (gpio_num_t)14, (gpio_num_t)16
-    }; // sck,miso,mosi,cs(ss),ce
-    bruceConfigPins.SDCARD_bus = {
-        (gpio_num_t)12, (gpio_num_t)13, (gpio_num_t)11, (gpio_num_t)4
-    }; // sck,miso,mosi,cs (shares HSPI bus with TFT/touch)
+        (gpio_num_t)18, (gpio_num_t)19, (gpio_num_t)23, (gpio_num_t)16, (gpio_num_t)21
+    }; // sck, miso, mosi, cs(csn), ce
+    bruceConfigPins.SDCARD_bus = {(gpio_num_t)18, (gpio_num_t)19, (gpio_num_t)23, (gpio_num_t)-1};
 
-    // Keep XPT2046 CS high until needed
-    pinMode(XPT2046_SPI_CONFIG_CS_GPIO_NUM, OUTPUT);
-    digitalWrite(XPT2046_SPI_CONFIG_CS_GPIO_NUM, HIGH);
+    // Inisialisasi 2 tombol (GPIO 22 = Next/Down, GPIO 17 = Select/Back)
+    pinMode(DW_BTN, INPUT_PULLUP);
+    pinMode(SEL_BTN, INPUT_PULLUP);
+    hal_buttons_init(buttonsCfg(), 2);
 
-    bruceConfig.colorInverted = 1;
+    // Pastikan NRF24 tidak mengganggu layar OLED SPI
+    pinMode(bruceConfigPins.NRF24_bus.cs, OUTPUT);
+    digitalWrite(bruceConfigPins.NRF24_bus.cs, HIGH);
+    pinMode(bruceConfigPins.NRF24_bus.io0, OUTPUT);
+    digitalWrite(bruceConfigPins.NRF24_bus.io0, LOW);
 }
 
 /***************************************************************************************
 ** Function name: _post_setup_gpio()
-** Location: main.cpp
-** Description:   second stage gpio setup — runs AFTER tft.init()
+** Description:   second stage gpio setup
 ***************************************************************************************/
-void _post_setup_gpio() {
-    // Initialize XPT2046 touch using hardware SPI (shares bus with display)
-    // Initialize XPT2046 touch using hardware SPI (shares bus with display)
-    if (!hal_touch_init(touchCfg(), 0, TFT_MOSI == CYD28_TouchR_MOSI)) {
-        Serial.println("[TOUCH] XPT2046 not started");
-    } else {
-        Serial.println("[TOUCH] XPT2046 started OK");
-    }
-
-    // Backlight on
-    hal_bright_attach(TFT_BL);
-    hal_bright_set(TFT_BL, 100);
-}
+void _post_setup_gpio() {}
 
 /*********************************************************************
 ** Function: setBrightness
-** location: settings.cpp
 ** set brightness value
 **********************************************************************/
-void _setBrightness(uint8_t brightval) { hal_bright_set(TFT_BL, brightval); }
+void _setBrightness(uint8_t brightval) {}
 
 /*********************************************************************
 ** Function: InputHandler
-** Handles the variables PrevPress, NextPress, SelPress, AnyKeyPress and EscPress
+** Handles PrevPress, NextPress, SelPress, AnyKeyPress and EscPress (2 tombol)
 **********************************************************************/
-void InputHandler(void) {
-    static long d_tmp = 0;
-    if (millis() - d_tmp > 200 || LongPress) {
-        BruceTouchPoint t;
-        if (hal_touch_read(touchCfg(), t)) {
-            d_tmp = millis();
-            hal_touch_apply(t);
-        }
-    }
-
-    checkPowerSaveTime();
-    if (digitalRead(BTN_PIN) == BTN_ACT) {
-        if (!wakeUpScreen()) AnyKeyPress = true;
-        SelPress = true;
-        long tmp = millis();
-        while ((millis() - tmp) < 200 && digitalRead(BTN_PIN) == BTN_ACT);
-    }
-}
+void InputHandler(void) { hal_buttons_poll_2(buttonsCfg()); }
 
 /*********************************************************************
 ** Function: powerOff
-** location: mykeyboard.cpp
-** Turns off the device (or try to)
+** Turns off the device
 **********************************************************************/
-void powerOff() { esp_deep_sleep_start(); }
-
-/*********************************************************************
-** Function: goToDeepSleep
-** location: mykeyboard.cpp
-** Puts the device into DeepSleep
-**********************************************************************/
-void goToDeepSleep() { esp_deep_sleep_start(); }
+void powerOff() {
+    esp_sleep_enable_ext0_wakeup((gpio_num_t)SEL_BTN, BTN_ACT);
+    esp_deep_sleep_start();
+}
 
 /*********************************************************************
 ** Function: checkReboot
-** location: mykeyboard.cpp
 ** Btn logic to turn off the device
 **********************************************************************/
 void checkReboot() {}
